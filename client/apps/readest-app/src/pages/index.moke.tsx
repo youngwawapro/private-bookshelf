@@ -84,9 +84,10 @@ export default function PrivateBookshelfHome() {
     return new PrivateBookshelfApi({
       host: { baseUrl },
       session: getShelfSession,
+      // rotate() already persisted via the shared storage layer; adopt the
+      // rotated session for this shelf view only.
       onSessionRefreshed: (session) => {
         if (!getShelfSession()) return;
-        saveSession(session);
         setBooksSession(session);
       },
     });

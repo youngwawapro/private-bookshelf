@@ -18,7 +18,7 @@
 import type { TTSClient } from '../tts/TTSClient';
 import { PrivateBookshelfApi } from './api';
 import { loadHostConfig } from './config';
-import { loadSession, saveSession } from './session';
+import { loadSession } from './session';
 import { PrivateBookshelfTTSClient, type PlaybackQualityIntent } from './PrivateBookshelfTTSClient';
 
 export type PrivateBookshelfTTSBook = {
@@ -146,23 +146,18 @@ export function useDefaultPrivateBookshelfTTSClient(
     const initialSession = loadSession();
     if (!host || !initialSession || !options.bookId) return null;
 
-    // Bind this client to the login it was created for instead of re-reading
-    // global storage on every request. An old view must never borrow a newer
-    // account's session (or write its refreshed tokens over that account).
-    let session = initialSession;
+    // Bind this client to the login it was created for, but resolve that
+    // login's current tokens through the shared storage layer on every
+    // request: a rotation by the shelf/reader (including one that only
+    // landed in the shared recovery entry) is adopted here, while a logout
+    // or account switch in any window ends this client instead of letting
+    // it borrow — or overwrite — the newer account's session.
+    const loginId = initialSession.loginId;
     const api = new PrivateBookshelfApi({
       host,
-      session: () => session,
-      onSessionRefreshed: (next) => {
+      session: () => {
         const current = loadSession();
-        if (
-          current &&
-          current.accessToken === session.accessToken &&
-          current.refreshToken === session.refreshToken
-        ) {
-          saveSession(next);
-        }
-        session = next;
+        return current && loginId && current.loginId === loginId ? current : null;
       },
     });
     const client = new PrivateBookshelfTTSClient(api, {

@@ -2,7 +2,7 @@ import '@/utils/polyfill';
 import Head from 'next/head';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  ApiError, PrivateBookshelfApi, clearSession, loadHostConfig, loadSession, saveSession,
+  ApiError, PrivateBookshelfApi, clearSession, loadHostConfig, loadSession,
   type AdminBook, type AdminUser, type BookCategory, type BookGroup, type ImportedBook,
 } from '@/services/privateBookshelf';
 import { AdminBooks, BookDetail, BookStatus, ManualBook, bookHref, type BookFilters } from '@/components/privateBookshelf/AdminBooks';
@@ -241,7 +241,7 @@ export default function AdminPage() {
       };
       const client = new PrivateBookshelfApi({ host, session: getSession, onSessionRefreshed: (latest) => {
         if (!getSession()) return;
-        saveSession(latest);
+        // rotate() already persisted via the shared storage layer.
         identity = boundId = sessionId(latest);
         renewedToken = latest.accessToken;
       }, fetchImpl: async (input, init) => {

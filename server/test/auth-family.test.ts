@@ -266,3 +266,32 @@ test("account-wide revocation deletes every family and invokes the callback", (t
   assert.equal(sessions.authenticateSession(second.accessToken), null);
   assert.equal(sessions.rotate(firstNext.refreshToken), null);
 });
+
+test("a write failure mid-rotation rolls back: old refresh stays usable, replay still revokes", (t) => {
+  const db = setup(t);
+  const sessions = new Sessions(db);
+  const first = adminLogin(sessions);
+  const family = sessions.authenticateSession(first.accessToken)!.family;
+
+  // Fail the insert of the newly issued refresh token, after the old token
+  // has been recorded as consumed and deleted inside rotate(). The client
+  // counterpart of this guarantee is the single-entry session storage: a
+  // rotation either lands completely on both sides or not at all.
+  db.exec(`CREATE TRIGGER fail_refresh_insert BEFORE INSERT ON sessions
+    WHEN NEW.kind = 'refresh' AND NEW.rotated_from IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END`);
+  assert.throws(() => sessions.rotate(first.refreshToken), /simulated write failure/);
+  db.exec("DROP TRIGGER fail_refresh_insert");
+
+  // Nothing was consumed and the family is intact: retrying with the same
+  // refresh token succeeds instead of being treated as a replay.
+  assert.deepEqual(familyRows(db, family), { sessions: 2, consumed: 0, registered: 1 });
+  const second = sessions.rotate(first.refreshToken);
+  assert.ok(second);
+  assert.equal(sessions.authenticateSession(second.accessToken)?.family, family);
+
+  // A genuine replay of the now-consumed token still revokes the family.
+  assert.equal(sessions.rotate(first.refreshToken), null);
+  assert.equal(sessions.authenticate(second.accessToken), null);
+  assert.deepEqual(familyRows(db, family), { sessions: 0, consumed: 0, registered: 0 });
+});

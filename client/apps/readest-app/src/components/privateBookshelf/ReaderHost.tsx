@@ -16,7 +16,7 @@ import {
   unregisterPrivateBookshelfBookIdResolver, unregisterPrivateBookshelfTTSClient,
 } from '@/services/privateBookshelf/registerTTSClient';
 import { loadHostConfig } from '@/services/privateBookshelf/config';
-import { loadCurrentUser, loadSession, saveSession } from '@/services/privateBookshelf/session';
+import { loadCurrentUser, loadSession } from '@/services/privateBookshelf/session';
 import {
   isReaderAccessDenied, PrivateReaderBook, privateReaderBooks, privateShelfUrl,
 } from '@/services/privateBookshelf/readerHost';
@@ -149,10 +149,11 @@ export default function ReaderHost({ bookId }: { bookId?: string } = {}) {
     const api = new PrivateBookshelfApi({
       host,
       session: () => hasSession() ? session : null,
+      // Persistence already happened in the shared storage layer; this is
+      // in-memory adoption only and must never throw the rotated session
+      // away (its predecessor refresh token is already consumed).
       onSessionRefreshed: (updated) => {
-        if (signal.aborted || !hasSession()) throw new ApiError(401, 'session changed');
-        saveSession(updated);
-        session = updated;
+        if (!signal.aborted) session = updated;
       },
       fetchImpl: async (input, init) => {
         if (signal.aborted || !hasSession()) throw new ApiError(401, 'session changed');

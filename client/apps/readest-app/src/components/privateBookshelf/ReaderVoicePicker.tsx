@@ -8,7 +8,7 @@ import { loadHostConfig } from '@/services/privateBookshelf/config';
 import { cancelPreview } from '@/services/privateBookshelf/previewAudio';
 import { usePreviewClip } from './AdminTtsUi';
 import { BOOK_CAST_VOICE } from '@/services/privateBookshelf/PrivateBookshelfTTSClient';
-import { loadSession, saveSession } from '@/services/privateBookshelf/session';
+import { loadSession } from '@/services/privateBookshelf/session';
 import type { TTSVoicesGroup } from '@/services/tts';
 
 // Keep the preview bound to the login that opened this catalog, including across token rotation.
@@ -25,9 +25,8 @@ function previewApi() {
   };
   return new PrivateBookshelfApi({
     host, session,
+    // Storage-layer persistence already happened in rotate(); adopt only.
     onSessionRefreshed(next) {
-      if (!session()) throw new Error('Session changed');
-      saveSession(next);
       login = next;
     },
   });

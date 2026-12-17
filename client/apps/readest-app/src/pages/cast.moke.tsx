@@ -11,7 +11,7 @@ import '@/utils/polyfill';
 import Head from 'next/head';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  PrivateBookshelfApi, loadHostConfig, loadSession, saveSession,
+  PrivateBookshelfApi, loadHostConfig, loadSession,
   type Voice, type CastBinding,
 } from '@/services/privateBookshelf';
 import type { AnalysisResult } from '@/services/privateBookshelf/types';
@@ -28,7 +28,7 @@ export default function CastPage() {
   const api = useMemo(() => {
     const host = loadHostConfig();
     if (!host) return null;
-    return new PrivateBookshelfApi({ host, session: loadSession, onSessionRefreshed: saveSession });
+    return new PrivateBookshelfApi({ host, session: loadSession });
   }, []);
 
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);

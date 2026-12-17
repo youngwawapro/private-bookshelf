@@ -12,7 +12,7 @@ import '@/utils/polyfill';
 import Head from 'next/head';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ApiError, PrivateBookshelfApi, loadHostConfig, loadSession, saveSession,
+  ApiError, PrivateBookshelfApi, loadHostConfig, loadSession,
   type ChapterRef, type Voice, type Chapter,
 } from '@/services/privateBookshelf';
 import type { ReadingProgress } from '@/services/privateBookshelf/api';
@@ -77,7 +77,7 @@ function PrivateBookshelfReader() {
   const api = useMemo(() => {
     const host = loadHostConfig();
     if (!host) return null;
-    return new PrivateBookshelfApi({ host, session: loadSession, onSessionRefreshed: saveSession });
+    return new PrivateBookshelfApi({ host, session: loadSession });
   }, []);
 
   useEffect(() => {
