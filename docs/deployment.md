@@ -33,6 +33,7 @@ cp .env.example .env        # 不要提交 .env；模板只有占位值
 | `PBS_DB_PATH` | SQLite 文件路径；`:memory:` 仅供测试，生产用仓库外的绝对路径 |
 | `PBS_ADMIN_USERNAME` / `PBS_ADMIN_PASSWORD` | **部署前必须改掉** PoC 默认口令 |
 | `PBS_CORS_ORIGINS` | 精确 http(s) origin 白名单，逗号分隔；禁止通配符/路径/凭据 |
+| `PBS_TRUSTED_PROXIES` | 可选。登录限流信任其 `X-Real-IP`/`X-Forwarded-For` 的反向代理 IP，逗号分隔，只接受字面 IP；loopback 代理（默认部署）始终可信，无需设置。见下「登录限流与反向代理信任」 |
 | `PBS_SOURCE_URL` | AGPL §13 的源码入口，客户端设置页展示 "Source" 链接 |
 | `PBS_TTS_PROVIDER` | `mock`（默认，可解码 WAV 正弦波）或 `azure` |
 | `PBS_AZURE_SPEECH_KEY` / `PBS_AZURE_SPEECH_REGION` | 仅 `azure` 模式需要，**只放本地 `.env`**，永不进仓 |
@@ -42,6 +43,51 @@ cp .env.example .env        # 不要提交 .env；模板只有占位值
 凭据红线：任何 `.env`、`tts.env`、`tokens.json`、`usage.jsonl`、密钥、
 订阅地址、书源、示例书、封面、模型权重、真实用户数据都**不提交**
 （见 `.gitignore` 与 `CONTRIBUTING.md`）。误提交按 `SECURITY.md` 轮换处理。
+
+### 登录限流与反向代理信任
+
+`POST /api/auth/login` 有失败限流：同一（来源 IP、用户名）连续失败 5 次后，
+后续尝试在密码验证前以 `429` + `Retry-After` 拒绝，延迟逐次加倍（上限
+15 分钟）；同一用户名跨 IP 失败 15 次、同一 IP 跨用户名失败 30 次也会触发
+各自较短／相同的延迟。成功登录清除该（IP、用户名）与用户名计数。被拒绝的
+尝试不写审计；本功能**不裁剪、不删除任何既有审计记录**，审计保留多久是
+另行决定的部署策略。
+
+限流的「来源 IP」必须是读者本人的地址，否则反向代理后所有读者会共用
+代理的限额。规则如下：
+
+- API 的直连对端是 loopback（`127.0.0.0/8`、`::1`，即本文默认的
+  「API 绑 loopback、TLS 反向代理在同一台主机」部署）时，信任代理写入的
+  `X-Real-IP`；没有 `X-Real-IP` 时取 `X-Forwarded-For` 的**最后一项**
+  （代理追加的那项，前面的可能是客户端伪造的）。仓库的
+  `deploy/nginx.example.conf` 与 `deploy/private-bookshelf/nginx.conf`
+  已按此设置（`X-Real-IP $remote_addr` 覆写、`$proxy_add_x_forwarded_for`
+  追加）。
+- 代理从非 loopback 地址连入 API（例如容器网桥地址）时，必须把该代理的
+  字面 IP 写入 `PBS_TRUSTED_PROXIES`（逗号分隔，只接受字面 IP，不接受
+  主机名、网段或通配符），否则转发头会被忽略、所有读者共用代理地址的
+  限额。
+- 直连对端既非 loopback 也未配置时，`X-Real-IP`／`X-Forwarded-For`
+  一律忽略，限流键就是直连地址——直接暴露 API 时客户端无法伪造转发头
+  绕过或嫁祸限流。
+- 代理前面还有一层 CDN／代理时，`$remote_addr` 是那一层的地址，所有
+  读者仍会共用限额；需在最内层代理用其真实 IP 模块（如 nginx
+  `real_ip`）还原读者地址后再覆写 `X-Real-IP`。同一 NAT 出口后的读者
+  本就共用来源 IP，（IP、用户名）与用户名维度仍按账号隔离，IP 维度
+  阈值（30 次）较高。
+
+部署后验证（用两个不同来源网络，或在代理后以两个读者地址模拟）：
+
+1. 从地址 A 对同一账号连续输错密码 5 次：前 5 次回 `401`，第 6 次
+   （即使密码正确）回 `429` 并带 `Retry-After`。
+2. 立刻从地址 B 对同一账号输错一次：应回 `401` 而非 `429`，输对密码应能
+   登录——证明 A、B 不共用（IP、用户名）限额。若 B 也回 `429`，说明
+   代理没有正确传递读者地址，或 `PBS_TRUSTED_PROXIES` 未包含代理的
+   连入地址。
+3. 从地址 A 登录另一个账号（正确密码）：应成功，证明限流按账号隔离。
+4. 绕过代理直连 API 端口并伪造 `X-Real-IP` 重复步骤 1：限流键应是
+   直连地址而非伪造值（换一个伪造值仍被拒），证明转发头只在受信任
+   代理后生效。
 
 ### TTS 多账号与音色组
 

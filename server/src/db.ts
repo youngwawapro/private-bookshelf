@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { scryptSync, timingSafeEqual } from "node:crypto";
+import { scrypt, scryptSync, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import type { Config } from "./config.ts";
 import type {
   AccessScope,
@@ -18,12 +19,36 @@ export function hashPassword(password: string, salt = randomBytesHex()): string 
   return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+const scryptAsync = promisify(scrypt);
+
+/**
+ * A well-formed hash of a throwaway password, with the same parameters and
+ * output length as real hashes. Verifying against it costs the same scrypt
+ * work as verifying a real account, so login can run it for unknown
+ * accounts and keep response timing independent of whether the username
+ * exists.
+ */
+export const DUMMY_PASSWORD_HASH =
+  "scrypt$0123456789abcdef0123456789abcdef$" +
+  "3da69c2a1e7f1bacffb5cdb0de9b5ed6dec2997acd330da52b57cfe51e6ef07a" +
+  "19b9e079d0311ff6c5ca74c0437d8961455a29e869d060e62fc60179b45b3d9b";
+
+/**
+ * Async verification: scrypt runs on the libuv thread pool instead of
+ * blocking the event loop, so a flood of login attempts cannot stall every
+ * other request. Malformed stored values fall back to the dummy hash so
+ * they cost the same work and simply never match.
+ */
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const parts = stored.split("$");
-  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
-  const expected = Buffer.from(parts[2], "hex");
-  const actual = scryptSync(password, parts[1], expected.length);
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  const wellFormed = parts.length === 3 && parts[0] === "scrypt" &&
+    parts[1].length > 0 && parts[1].length <= 128 &&
+    /^[0-9a-f]+$/i.test(parts[2]) && parts[2].length % 2 === 0 &&
+    parts[2].length >= 64 && parts[2].length <= 256;
+  const [, salt, hex] = wellFormed ? parts : DUMMY_PASSWORD_HASH.split("$");
+  const expected = Buffer.from(hex, "hex");
+  const actual = await scryptAsync(password, salt, expected.length);
+  return wellFormed && expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
 function randomBytesHex(): string {

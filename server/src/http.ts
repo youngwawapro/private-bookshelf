@@ -41,6 +41,7 @@ import type { SharedAudio, SharedAudioKey } from './tts/shared-audio.ts';
 import type { ManagedSpeakRequest } from './tts/managed-router.ts';
 import { listTtsAttemptUsage, trackUnmanagedTtsAttempt, TtsUsageError, usageReport, usageSummary } from "./tts/usage.ts";
 import { AUDIT_ACTIONS, auditPage, auditReport, AuditQueryError, recordAudit } from "./audit.ts";
+import { attemptedUsernameFingerprint, clientIp, LoginGuard } from "./login-guard.ts";
 import { routeAdminTasks } from './admin-tasks.ts';
 import { routeAdminBookTasks } from './admin-book-tasks.ts';
 import { ReadingPlanError, type ReadingRange } from './tts/reading-plan.ts';
@@ -118,6 +119,7 @@ type Ctx = {
   url: URL;
   user: User | null;
   body: unknown;
+  loginGuard: LoginGuard;
 };
 
 /**
@@ -297,7 +299,8 @@ function withReaderBook<T>(ctx: Ctx, bookId: string, transaction: typeof withRea
   }
 }
 
-export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body">) {
+export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" | "body" | "loginGuard">) {
+  const loginGuard = new LoginGuard();
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     applyCors(req, res, ctxBase.config.corsOrigins);
     if (req.method === "OPTIONS") {
@@ -308,7 +311,7 @@ export function createHandler(ctxBase: Omit<Ctx, "req" | "res" | "url" | "user" 
     try {
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
       const user = ctxBase.sessions.authenticate(bearerToken(req.headers.authorization));
-      const ctx: Ctx = { ...ctxBase, req, res, url, user, body: {} };
+      const ctx: Ctx = { ...ctxBase, req, res, url, user, body: {}, loginGuard };
       const importPath = /^\/api\/admin\/imports(?:\/([^/]+)(?:\/(preview|confirm))?)?$/.exec(url.pathname);
       if (importPath) {
         await routeImport(ctx, importPath[1], importPath[2]);
@@ -1200,15 +1203,29 @@ async function route(ctx: Ctx): Promise<void> {
     const body = objectBody(ctx);
     const username = typeof body.username === "string" ? body.username : "";
     const password = typeof body.password === "string" ? body.password : "";
-    const result = ctx.sessions.login(username, password);
+    const ip = clientIp(req.socket.remoteAddress, req.headers, ctx.config.trustedProxies);
+    const retryAfterMs = ctx.loginGuard.retryAfterMs(ip, username);
+    if (retryAfterMs > 0) {
+      // Refused before any password work or audit write, so a flood cannot
+      // burn scrypt CPU or grow the audit trail. Existing audit history is
+      // never trimmed here; retention is a separate deployment policy. The
+      // response does not say which dimension tripped or whether the
+      // account exists.
+      res.setHeader("Retry-After", Math.ceil(retryAfterMs / 1000));
+      throw new HttpError(429, "too many login attempts");
+    }
+    const result = await ctx.sessions.login(username, password);
     if (!result) {
-      const account = ctx.db.prepare('SELECT id, username FROM users WHERE username = ? COLLATE NOCASE')
-        .get(username) as { id: string; username: string } | undefined;
+      ctx.loginGuard.recordFailure(ip, username);
+      // Never attribute a failed attempt to an account: the guessed name is
+      // recorded only as a short hash fingerprint for correlation.
       recordAudit(ctx.db, {
-        actor_id: account?.id, actor_username: account?.username, action: AUDIT_ACTIONS.login, outcome: "failure",
+        action: AUDIT_ACTIONS.login, outcome: "failure",
+        detail: `attempted_username_sha256=${attemptedUsernameFingerprint(username)}`,
       });
       throw new HttpError(401, "invalid credentials");
     }
+    ctx.loginGuard.recordSuccess(ip, username);
     recordAudit(ctx.db, {
       actor_id: result.user.id, actor_username: result.user.username,
       action: AUDIT_ACTIONS.login, outcome: "success",

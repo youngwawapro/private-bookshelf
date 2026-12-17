@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { findUserById, findUserByUsername, legacyAccessScope, legacyAgeLimit, verifyPassword, withImmediateTransaction } from "./db.ts";
+import { DUMMY_PASSWORD_HASH, findUserById, findUserByUsername, legacyAccessScope, legacyAgeLimit, verifyPassword, withImmediateTransaction } from "./db.ts";
 import type { PublicUser, User } from "./types.ts";
 
 /**
@@ -52,9 +52,14 @@ export class Sessions {
     this.prune();
   }
 
-  login(username: string, password: string): LoginSession | null {
+  async login(username: string, password: string): Promise<LoginSession | null> {
     const user = findUserByUsername(this.db, username);
-    if (!user || user.disabled || !verifyPassword(password, user.passwordHash)) return null;
+    // Always run one async scrypt verification — against the dummy hash when
+    // the account does not exist — so neither timing nor event-loop blocking
+    // reveals whether the username is real. Disabled accounts verify against
+    // their real hash and still fail.
+    const passwordOk = await verifyPassword(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH);
+    if (!user || user.disabled || !passwordOk) return null;
     return withImmediateTransaction(this.db, () => {
       const current = findUserById(this.db, user.id);
       if (!current || current.disabled || current.passwordHash !== user.passwordHash || current.username !== username) {

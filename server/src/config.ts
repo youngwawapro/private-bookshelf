@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 /** Server configuration. Credentials only ever enter here, never in responses. */
 export type Config = {
   host: string;
@@ -16,6 +18,14 @@ export type Config = {
   analyzerVersion: string;
   /** Explicit allowlist of browser origins allowed to call this API. */
   corsOrigins: string[];
+  /**
+   * Reverse-proxy addresses whose X-Real-IP / X-Forwarded-For headers may be
+   * trusted for login throttling, in addition to loopback (always trusted).
+   * Empty unless the proxy reaches the API from a non-loopback address.
+   * See docs/deployment.md ("登录限流与反向代理信任") for how to verify that
+   * readers behind the proxy do not share one throttling key.
+   */
+  trustedProxies: string[];
 };
 
 const num = (name: string, fallback: number): number => {
@@ -54,6 +64,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ttsMonthlyCharLimit: num("PBS_TTS_MONTHLY_CHAR_LIMIT", 0),
     analyzerVersion: env.PBS_ANALYZER_VERSION?.trim() || "rules-1",
     corsOrigins,
+    trustedProxies: parseTrustedProxies(env.PBS_TRUSTED_PROXIES),
   };
   if (provider === "azure" && (!config.azureSpeechKey || !config.azureSpeechRegion)) {
     throw new Error(
@@ -87,6 +98,15 @@ function parseOrigins(raw: string | undefined): string[] {
     ) {
       throw new Error("PBS_CORS_ORIGINS entries must be exact http(s) origins");
     }
+  }
+  return entries;
+}
+
+/** Only literal IP addresses are accepted; no hostnames, ranges or wildcards. */
+function parseTrustedProxies(raw: string | undefined): string[] {
+  const entries = (raw ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+  for (const entry of entries) {
+    if (!isIP(entry)) throw new Error("PBS_TRUSTED_PROXIES entries must be literal IP addresses");
   }
   return entries;
 }

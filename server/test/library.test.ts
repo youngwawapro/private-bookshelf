@@ -110,7 +110,7 @@ test("category and metadata changes keep published content and down/up keeps rea
   assert.equal(readableBook(db, reader, book.id)?.contentHash, book.contentHash);
 });
 
-test("account credential changes and suspension revoke every saved session atomically", (t) => {
+test("account credential changes and suspension revoke every saved session atomically", async (t) => {
   const db = createDatabase(config);
   t.after(() => db.close());
   const previous = randomUUID();
@@ -121,8 +121,8 @@ test("account credential changes and suspension revoke every saved session atomi
     username, [credentialField]: previous, access_scope: "selected", allowed_book_ids: [book.id],
   }, true));
   const sessions = new Sessions(db);
-  const first = sessions.login(username, previous)!;
-  const second = sessions.login(username, previous)!;
+  const first = await sessions.login(username, previous)!;
+  const second = await sessions.login(username, previous)!;
   const rotated = sessions.rotate(first.refreshToken)!;
   assert.throws(() => updateUser(db, reader.id, parseUserInput({
     [credentialField]: next, allowed_group_ids: ["missing"],
@@ -134,27 +134,27 @@ test("account credential changes and suspension revoke every saved session atomi
     assert.equal(sessions.authenticate(issued.accessToken), null);
     assert.equal(sessions.rotate(issued.refreshToken), null);
   }
-  assert.equal(sessions.login(username, previous), null);
-  const active = sessions.login(username, next)!;
+  assert.equal(await sessions.login(username, previous), null);
+  const active = await sessions.login(username, next)!;
   assert.ok(active);
   updateUser(db, reader.id, { username: "", disabled: true });
-  assert.equal(sessions.login(username, next), null);
+  assert.equal(await sessions.login(username, next), null);
   assert.equal(sessions.authenticate(active.accessToken), null);
   assert.equal(sessions.rotate(active.refreshToken), null);
   updateUser(db, reader.id, { username: "", disabled: false });
   assert.equal(sessions.authenticate(active.accessToken), null, "re-enabling cannot restore a session");
-  assert.ok(sessions.login(username, next));
+  assert.ok(await sessions.login(username, next));
   assert.ok(readableBook(db, reader, book.id), "re-enabling restores grants");
 });
 
-test("migration preserves the effective permissions and sessions of old users across restarts", () => {
+test("migration preserves the effective permissions and sessions of old users across restarts", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pbs-library-migration-"));
   const diskConfig = { ...config, dbPath: join(dir, "library.sqlite") };
   try {
     let db = createDatabase(diskConfig);
     try {
       const legacyGuestBook = findUserByUsername(db, "guest")!.allowedBookIds[0];
-      const issued = new Sessions(db).login(config.adminUsername, config.adminPassword)!;
+      const issued = await new Sessions(db).login(config.adminUsername, config.adminPassword)!;
       db.exec(`UPDATE users SET age_limit = 3 WHERE policy IN ('all', 'allowlist');
         UPDATE users SET age_limit = NULL WHERE username = 'kid';
         ALTER TABLE users DROP COLUMN access_scope;
