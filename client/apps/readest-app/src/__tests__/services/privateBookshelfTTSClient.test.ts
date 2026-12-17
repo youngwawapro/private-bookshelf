@@ -633,6 +633,120 @@ describe('PrivateBookshelfTTSClient', () => {
     expect(await client.pause()).toBe(false);
   });
 
+  it('keeps speech paused during synthesis and plays the prepared audio on resume', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中暂停。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    ready.resolve();
+    await vi.waitFor(() => expect(createAudio).toHaveBeenCalledOnce());
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    expect(await client.resume()).toBe(true);
+    expect(fakeAudio.play).toHaveBeenCalledOnce();
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    // Resume replays the prepared audio; it never re-synthesizes (no double billing).
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('sounds prepared speech when resumed before synthesis finishes', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中恢复。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    expect(await client.resume()).toBe(true);
+    ready.resolve();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    fakeAudio.finish();
+    expect((await pending).value?.code).toBe('end');
+    expect(api.speak).toHaveBeenCalledOnce();
+  });
+
+  it('surfaces a synthesis error that lands while paused during preparation', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      throw new Error('synthesis failed');
+    });
+    const client = makeClient();
+    await client.init();
+    const pending = client.speak('准备中出错。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    ready.resolve();
+    expect((await pending).value?.code).toBe('error');
+    expect(api.speak).toHaveBeenCalledOnce();
+    expect(await client.pause()).toBe(false);
+  });
+
+  it('never sounds the previous book after a switch stops preparation-paused speech', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient('book-1');
+    await client.init();
+    const pending = client.speak('旧书准备中。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    // Switching books stops speech on the old client first.
+    await client.stop();
+    ready.resolve();
+    await pending;
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    // A stray resume after the switch must not resurrect the old book's audio.
+    expect(await client.resume()).toBe(false);
+    expect(fakeAudio.play).not.toHaveBeenCalled();
+    // The new book/chapter takes over cleanly and sounds immediately.
+    const next = client.speak('新书第一句。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+    fakeAudio.finish();
+    expect((await next).value?.code).toBe('end');
+  });
+
+  it('a long preparation pause does not block the next chapter from taking over', async () => {
+    const ready = Promise.withResolvers<void>();
+    api.speak.mockImplementationOnce(async () => {
+      await ready.promise;
+      return { audio: wavBytes(), contentType: 'audio/x-wav' };
+    });
+    const client = makeClient('book-1');
+    await client.init();
+    const pending = client.speak('长暂停准备中。', new AbortController().signal).next();
+    await vi.waitFor(() => expect(api.speak).toHaveBeenCalledOnce());
+    expect(await client.pause()).toBe(true);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 10 * 60_000);
+    try {
+      ready.resolve();
+      await vi.waitFor(() => expect(createAudio).toHaveBeenCalledOnce());
+      expect(fakeAudio.play).not.toHaveBeenCalled();
+      // Abandon the long-paused sentence; the next chapter must sound at once,
+      // unaffected by the stale pause intent.
+      await client.stop();
+      await pending;
+      const next = client.speak('新章第一句。', new AbortController().signal).next();
+      await vi.waitFor(() => expect(fakeAudio.play).toHaveBeenCalledOnce());
+      fakeAudio.finish();
+      expect((await next).value?.code).toBe('end');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('plays the same response through WebAudio when the media element is blocked', async () => {
     const { context, sources } = mockBufferedContext();
     const bytes = wavBytes();

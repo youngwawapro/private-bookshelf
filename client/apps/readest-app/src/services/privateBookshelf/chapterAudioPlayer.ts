@@ -204,6 +204,10 @@ export class ChapterAudioPlayer {
   pause() {
     this.quality?.pause();
     this.desired = false;
+    // Record the pause even before playback starts (no 'pause' event fires
+    // on an already-paused element), so a long preparation pause still
+    // takes the reopen path on resume instead of trusting a stale lease.
+    this.pausedAt ??= Date.now();
     this.reconnect?.abort();
     this.media.cancelPreparation?.();
     this.player.pause();
