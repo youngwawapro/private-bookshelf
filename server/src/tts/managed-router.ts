@@ -363,21 +363,29 @@ export class ManagedTtsRouter<Account extends ManagedRoutingAccount = ManagedRou
           this.#quota.finish(candidate.attemptId, 'uncertain', 'canceled', this.#now());
           request.signal.throwIfAborted();
         }
-        const retryable = failure instanceof TtsProviderError && (failure.code === 'unavailable' || failure.code === 'timeout') &&
-          (failure.scope === 'network' || failure.scope === 'provider') &&
-          (failure.uncertain || failure.delivery === 'unknown' || failure.delivery === 'not_sent' && !candidate.fallback);
-        const shortRetry = !!recover && retryable && !recovered && sends < MAX_ATTEMPTS && performance.now() + LIVE_RECOVERY_MS < deadline;
-        const error = this.#recordProviderFailure(candidate, failure, signal.aborted, false, shortRetry);
-        if (shortRetry && recover) {
-          const waitMs = Math.max(LIVE_RECOVERY_MS, (quotaTime(error.retryAt) ?? 0) - this.#now());
-          if (waitMs > MAX_LIVE_RECOVERY_WAIT_MS || performance.now() + waitMs >= deadline) throw error;
+        const transient = failure instanceof TtsProviderError && (failure.code === 'unavailable' || failure.code === 'timeout') &&
+          (failure.scope === 'network' || failure.scope === 'provider');
+        // Only a proven not-sent failure is safe to send again: an uncertain or unknown-delivery
+        // attempt may already have been charged, so resending it would double-bill. Uncertain
+        // failures may still check inventory once in case another reader stocked the clip.
+        const resendable = transient && failure.delivery === 'not_sent' && !failure.uncertain && !candidate.fallback;
+        const willResend = resendable && sends < MAX_ATTEMPTS;
+        const shortRecovery = !!recover && transient && !recovered &&
+          (failure.uncertain || failure.delivery === 'unknown' || willResend) &&
+          performance.now() + LIVE_RECOVERY_MS < deadline;
+        const error = this.#recordProviderFailure(candidate, failure, signal.aborted, false, shortRecovery && willResend);
+        if (shortRecovery && recover) {
+          const waitMs = willResend
+            ? Math.max(LIVE_RECOVERY_MS, (quotaTime(error.retryAt) ?? 0) - this.#now())
+            : LIVE_RECOVERY_MS;
+          if (willResend && (waitMs > MAX_LIVE_RECOVERY_WAIT_MS || performance.now() + waitMs >= deadline)) throw error;
           // Release the failed attempt before sleeping. Other readers share this one recovery via AudioFlights.
           await sleep(waitMs, undefined, { signal: request.signal });
           request.signal?.throwIfAborted();
           request.beforeAttempt?.();
           const cached = recover();
           if (cached) return { ...cached, recoveredFromInventory: true };
-          if (performance.now() >= deadline) throw error;
+          if (!willResend || performance.now() >= deadline) throw error;
           recovered = true;
           lastError = error;
           attempted.delete(candidate.account.id);

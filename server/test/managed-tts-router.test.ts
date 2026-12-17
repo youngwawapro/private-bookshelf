@@ -781,6 +781,39 @@ test('buffered cast recovery checks authorization and uses a new inventory hit b
   assert.equal(router.listUsage().attempts[0].status, 'uncertain');
 });
 
+test('buffered cast recovery never resends after an uncertain failure, but a proven not-sent failure may resend', async t => {
+  const f = fixture(t, ['a']);
+  let sends = 0;
+  const router = f.makeRouter(async () => {
+    sends++;
+    if (sends === 1) throw new TtsProviderError('unavailable', { uncertain: true });
+    return audio;
+  });
+  await assert.rejects(router.speak({ ...request, castAssigned: true, recoverClip: () => null }),
+    providerCode('unavailable'));
+  assert.equal(f.calls.length, 1, 'an uncertain send may already have been charged and must not be repeated');
+  assert.deepEqual(router.listUsage().attempts.map(({ status }) => status), ['uncertain']);
+  assert.deepEqual(router.listUsage().summary.by_status.uncertain, { requests: 1, chars: 3 },
+    'the possibly-charged attempt stays separately recorded in the provider attempt ledger');
+
+  const g = fixture(t, ['a']);
+  g.group.routing = 'manual';
+  g.group.manualVoiceId = 'voice-a';
+  let provenSends = 0;
+  const proven = g.makeRouter(async () => {
+    provenSends++;
+    if (provenSends === 1) {
+      throw new TtsProviderError('unavailable', { uncertain: false, delivery: 'not_sent', scope: 'network' });
+    }
+    return audio;
+  });
+  const item = await proven.speak({ ...request, castAssigned: true,
+    recoverClip: () => { g.clock.now += 1_000; return null; } });
+  assert.equal(item.actualVoiceId, 'voice-a');
+  assert.equal(g.calls.length, 2, 'a proven not-sent failure was never charged and may be resent once');
+  assert.deepEqual(proven.listUsage().attempts.map(({ status }) => status).sort(), ['rejected', 'succeeded']);
+});
+
 test('cancel during recovery, an explicit long hold and revoked authorization prevent another cast send', async t => {
   const f = fixture(t, ['a']);
   const controller = new AbortController();

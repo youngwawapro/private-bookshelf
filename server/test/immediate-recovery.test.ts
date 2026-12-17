@@ -23,41 +23,26 @@ async function missingClip(t: Parameters<typeof playbackFixture>[0], errors: num
     results: () => app.db.prepare("SELECT status FROM managed_tts_attempts WHERE source='immediate' ORDER BY rowid").all().map(r => r.status) };
 }
 
-test('one buffered cast POST survives a transient 503, publishes the result and does not record a listen', async t => {
-  const { app, admin, speak, attempts, results } = await missingClip(t, [503]);
-  const first = await speak();
-  assert.equal(first.status, 200);
-  assert.equal(first.headers.get('X-PBS-Audio-Source'), 'live');
-  const cached = await speak();
-  assert.equal(cached.headers.get('X-PBS-Audio-Source'), 'shared');
-  assert.deepEqual(await first.arrayBuffer(), await cached.arrayBuffer());
-  assert.deepEqual(results(), ['uncertain', 'succeeded']);
+test('one buffered cast POST never resends after a transient 503 that may already have been charged', async t => {
+  const { app, speak, attempts, results } = await missingClip(t, [503]);
+  const response = await speak();
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, 'unavailable');
+  assert.deepEqual(results(), ['uncertain']);
   const failure = app.db.prepare("SELECT upstream_status, failure_scope FROM managed_tts_attempts WHERE status='uncertain'").get();
   assert.equal(failure?.upstream_status, 503);
   assert.equal(failure?.failure_scope, 'provider');
-  assert.equal(attempts(), 2);
-  const delivery = first.headers.get('x-pbs-delivery-id');
-  assert.ok(delivery && delivery !== cached.headers.get('x-pbs-delivery-id'));
-  const evidence = () => app.db.prepare('SELECT * FROM playback_quality_deliveries WHERE id=?').get(delivery);
-  for (let i = 0; i < 60 && !evidence(); i++) await delay(20);
-  const observed = evidence()!;
-  assert.equal(observed.source, 'live');
-  assert.equal(JSON.parse(String(observed.attempt_ids)).length, 2);
-  assert.ok(Number(observed.synthesis_ms) > 0);
+  assert.equal(attempts(), 1, 'the inventory check must not turn into a second provider send');
   assert.equal(app.db.prepare('SELECT count(*) AS n FROM listening_progress').get()?.n, 0);
-  const { inventory } = await json<{ inventory: { continuous_end: number; chapter_titles: Record<string,string> }[] }>(
-    await app.request('/api/admin/tts/inventory', auth(admin)));
-  assert.equal(inventory[0]!.continuous_end, 1);
-  assert.equal(inventory[0]!.chapter_titles['1'], completeChapters[0]![0]);
 });
 
-test('a repeated upstream failure stops after one recovery and preserves both attempts', async t => {
+test('an uncertain upstream failure stops after the inventory check and preserves the single attempt', async t => {
   const { speak, attempts, results } = await missingClip(t, [503, 502, 503]);
   const response = await speak();
   assert.equal(response.status, 503);
   assert.equal((await response.json()).code, 'unavailable');
-  assert.equal(attempts(), 2);
-  assert.deepEqual(results(), ['uncertain', 'uncertain']);
+  assert.equal(attempts(), 1);
+  assert.deepEqual(results(), ['uncertain']);
 });
 
 test('a real segmented start in a missing last chapter stocks only future clips, not the skipped prefix', async t => {

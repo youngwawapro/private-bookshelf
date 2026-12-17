@@ -21,6 +21,7 @@ import { TtsProviderError } from '../src/tts/provider.ts';
 import { SharedAudio } from '../src/tts/shared-audio.ts';
 import { segmentId } from '../src/tts/audio-identity.ts';
 import { getTtsPlanWork } from '../src/tts/plan-work.ts';
+import { TtsQuota } from '../src/tts/tts-quota.ts';
 import { ReadingPlanStore } from '../src/tts/reading-plan-store.ts';
 import { AudioInventory } from '../src/tts/audio-inventory.ts';
 import { buildSineWav } from '../src/tts/wav.ts';
@@ -1606,7 +1607,7 @@ test('queue migration backfills only published automatic role switches and is id
   }
 });
 
-test('v2 jobs retry uncertain sends and failed writes on the same target after pause and restart', async (t) => {
+test('v2 jobs never auto-retry uncertain sends, but retry failed writes on the same target after pause and restart', async (t) => {
   for (const failure of ['uncertain', 'write'] as const) await t.test(failure, async (t) => {
     const f = await fixture(t);
     const store = replacementStore(f);
@@ -1638,34 +1639,91 @@ test('v2 jobs retry uncertain sends and failed writes on the same target after p
     const old = queue(t, f, options);
     const { id } = old.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
     old.startScheduler();
-    const first = await status(old, id, 'waiting');
+    const first = await status(old, id, failure === 'uncertain' ? 'failed' : 'waiting');
     assert.equal(first.error, failure === 'uncertain' ? 'timeout' : 'storage_full');
     assert.equal(first.progress.segments_completed, 1);
-    assert.equal(first.retry_count, failure === 'uncertain' ? 1 : undefined);
-    assert.ok(Date.parse(first.retry_at!) > Date.now());
+    assert.equal(first.retry_count, undefined);
+    if (failure === 'uncertain') {
+      assert.equal(first.retry_at, null, 'an uncertain send may already have been charged and must not auto-retry');
+      assert.deepEqual(first.actions, ['retry', 'cancel']);
+      await delay(50);
+      assert.deepEqual(sent, ['Chapter two', 'Another chapter.'], 'no automatic resend after an uncertain failure');
+    } else {
+      assert.ok(Date.parse(first.retry_at!) > Date.now());
+    }
     const workKey = bodyKeys[0];
     const original = getTtsPlanWork(db, workKey)!;
     assert.equal(original.state, 'ready');
     assert.equal(db.prepare('SELECT status FROM managed_tts_attempts WHERE id = ?').get(original.attempt_id)?.status,
       failure === 'uncertain' ? 'uncertain' : 'succeeded');
-    assert.equal(old.action(id, 'pause').retry_at, first.retry_at);
+    if (failure === 'write') assert.equal(old.action(id, 'pause').retry_at, first.retry_at);
     old.close();
 
     const jobs = queue(t, f, options);
-    assert.equal(jobs.get(id)?.status, 'paused');
+    assert.equal(jobs.get(id)?.status, failure === 'uncertain' ? 'failed' : 'paused');
     assert.equal(jobs.get(id)?.retry_count, first.retry_count);
     assert.equal(jobs.get(id)?.dispatch_count, 1);
     assert.equal(jobs.get(id)?.max_dispatches_per_segment, 11);
-    assert.equal(jobs.action(id, 'resume').retry_at, first.retry_at);
+    if (failure === 'write') assert.equal(jobs.action(id, 'resume').retry_at, first.retry_at);
     fail = false;
     db.prepare('UPDATE managed_tts_holds SET retry_at = 0').run();
     db.prepare('UPDATE audio_jobs SET retry_at = 0 WHERE id = ?').run(id);
+    // Only an explicit manual retry may spend again after an uncertain failure.
+    if (failure === 'uncertain') jobs.action(id, 'retry');
     jobs.startScheduler();
     assert.equal((await status(jobs, id, 'ready')).progress.segments_completed, 2);
     assert.deepEqual(sent, ['Chapter two', 'Another chapter.', 'Another chapter.']);
     assert.deepEqual(bodyKeys, [workKey, workKey]);
     assert.equal(getTtsPlanWork(db, workKey)?.state, 'completed');
     assert.notEqual(getTtsPlanWork(db, workKey)?.attempt_id, original.attempt_id);
+  });
+});
+
+test('restart never auto-resends a segment with a recorded uncertain attempt, but manual retry may', async (t) => {
+  for (const mode of ['interrupted', 'scheduled', 'paused'] as const) await t.test(mode, async (t) => {
+    const f = await fixture(t);
+    const { db, admin, book } = f;
+    new TtsQuota(db);
+    const sent: string[] = [];
+    const render = async (request: AudioJobRenderRequest) => {
+      request.beforeAttempt();
+      sent.push(request.text);
+      request.beforeCommit('narrator');
+      return { actualVoiceId: 'narrator' };
+    };
+    const old = queue(t, f, { render });
+    const { id } = old.create(admin, { book_id: book.id, selection: { kind: 'range', start: 2, end: 2 } });
+    const workKey = `uncertain-${mode}`;
+    const now = Date.now();
+    db.prepare(`INSERT INTO managed_tts_attempts
+      (id, account_id, voice_id, book_id, provider, user_id, requested_chars, started_at, lease_until,
+       dispatched_at, work_key, source, job_id, status, error, finished_at)
+      VALUES (?, 'mock', 'narrator', ?, 'mock', ?, 16, ?, ?, ?, ?, 'background', ?, 'uncertain', 'timeout', ?)`)
+      .run(`attempt-${mode}`, book.id, admin.id, now - 60_000, now - 30_000, now - 60_000, workKey, id, now - 30_000);
+    if (mode === 'interrupted') {
+      // The worker died after the provider send was recorded uncertain, before failing the job.
+      db.prepare(`UPDATE audio_jobs SET status = 'running', owner = 'dead-worker', lease_until = 1,
+        attempt_started = 1, attempt_work_key = ?, dispatch_work_key = ? WHERE id = ?`).run(workKey, workKey, id);
+    } else {
+      // An older version had already scheduled (or paused) an automatic retry of the uncertain send.
+      db.prepare(`UPDATE audio_jobs SET status = ?, error = 'timeout', retry_at = ?, retry_count = 1,
+        attempt_started = 0, attempt_work_key = NULL, dispatch_work_key = ? WHERE id = ?`)
+        .run(mode === 'paused' ? 'paused' : 'waiting', mode === 'paused' ? now + 60_000 : 0, workKey, id);
+    }
+    old.close();
+
+    const jobs = queue(t, f, { render });
+    jobs.startScheduler();
+    const failed = await status(jobs, id, 'failed');
+    assert.equal(failed.error, 'timeout');
+    assert.equal(failed.retry_at, null, 'a recorded uncertain attempt must not be scheduled for automatic resend');
+    assert.deepEqual(failed.actions, ['retry', 'cancel']);
+    await delay(50);
+    assert.deepEqual(sent, [], 'restart recovery must not resend a possibly-charged segment');
+    // Only the explicit manual retry may spend again.
+    jobs.action(id, 'retry');
+    assert.equal((await status(jobs, id, 'ready')).progress.segments_completed, 2);
+    assert.deepEqual(sent, ['Chapter two', 'Another chapter.']);
   });
 });
 

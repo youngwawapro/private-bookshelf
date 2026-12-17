@@ -762,9 +762,37 @@ export class AudioJobs {
     const updatedAt = new Date(now).toISOString();
     this.#db.prepare(`UPDATE audio_jobs SET status = CASE WHEN status = 'running' THEN 'queued' ELSE status END,
       owner = NULL, lease_until = NULL, updated_at = ? WHERE lease_until <= ?`).run(updatedAt, now);
+    // A retry scheduled by an older version (or before a restart) must not resend a segment whose
+    // latest attempt is already recorded uncertain: that send may already have been charged.
+    // Fail it for an explicit manual retry instead. A manually retried job is queued with no
+    // retry_at, so it is not caught here.
+    for (const row of this.#db.prepare(`SELECT * FROM audio_jobs
+      WHERE (status = 'waiting' OR (status = 'paused' AND retry_at IS NOT NULL))
+        AND dispatch_work_key IS NOT NULL AND NOT (${LEGACY_WHOLE_BOOK})`).all() as JobRow[]) {
+      const code = this.#uncertainAttemptError({ ...row, attempt_work_key: null });
+      if (!code) continue;
+      this.#db.prepare('UPDATE audio_jobs SET attempt_started = 0, attempt_work_key = NULL WHERE id = ?').run(row.id);
+      this.#finish(row.id, 'failed', code);
+    }
     this.#db.prepare(`UPDATE audio_jobs SET status = 'queued', error = NULL, retry_at = NULL, finished_at = NULL,
       attempt_started = 1, updated_at = ? WHERE owner IS NULL AND status = 'failed' AND NOT (${LEGACY_WHOLE_BOOK})
       AND coalesce(automatic, 0) = 0 AND error IN ('reconciliation_required', 'redispatch_required')`).run(updatedAt);
+  }
+
+  /** Error code when this job's latest attempt for its in-flight segment is recorded uncertain. */
+  #uncertainAttemptError(job: Pick<JobRow, 'id' | 'attempt_work_key' | 'dispatch_work_key'>): AudioJobErrorCode | null {
+    const workKey = job.attempt_work_key ?? job.dispatch_work_key;
+    if (!workKey || !audioTableExists(this.#db, 'managed_tts_attempts')) return null;
+    const columns = new Set(this.#db.prepare("SELECT name FROM pragma_table_info('managed_tts_attempts')").all()
+      .map(({ name }) => String(name)));
+    if (!columns.has('job_id') || !columns.has('work_key')) return null;
+    const attempt = this.#db.prepare(`SELECT status, error FROM managed_tts_attempts
+      WHERE job_id = ? AND work_key = ? ORDER BY rowid DESC LIMIT 1`).get(job.id, workKey) as
+      { status: string; error: string | null } | undefined;
+    if (attempt?.status !== 'uncertain') return null;
+    const failures: readonly string[] = ['rate_limit', 'quota', 'auth', 'unavailable', 'timeout', 'invalid_output',
+      'pronunciation_unsupported', 'invalid_input', 'invalid_request', 'voice_unavailable', 'model_unavailable'];
+    return attempt.error && failures.includes(attempt.error) ? attempt.error as TtsFailure : 'attempt_interrupted';
   }
 
   #claim(): JobRow | undefined {
@@ -1679,6 +1707,17 @@ export class AudioJobs {
       if (['content_changed', 'analysis_changed', 'cast_changed', 'cast_not_published', 'analysis_not_published', 'plan_changed', 'diff_stale'].includes(code)) {
         this.#discardStaging(job);
       }
+      // An uncertain send may already have been charged, whether it just failed, the job was
+      // paused mid-send, or a restart found the recorded uncertain attempt behind an interrupted
+      // segment (shared inventory was already checked before this point). Never schedule an
+      // automatic resend or let a plain resume resend it: fail for an explicit manual retry.
+      const uncertainCode = error instanceof TtsProviderError && mayHaveBeenCharged(error) ? error.code
+        : code === 'attempt_interrupted' ? this.#uncertainAttemptError(job) : null;
+      if (uncertainCode) {
+        this.#db.prepare('UPDATE audio_jobs SET attempt_started = 0, attempt_work_key = NULL WHERE id = ?').run(id);
+        this.#finish(id, 'failed', uncertainCode);
+        return;
+      }
       this.#retryFailure(job, code, wait);
     });
   }
@@ -1817,6 +1856,11 @@ function jobActions(job: JobRow): readonly AudioJobAction[] {
 
 type RetryWait = { code: AudioJobErrorCode; kind: 'wait' | 'retry'; retryAt?: string };
 
+/** An uncertain or unknown-delivery send may already have been charged by the provider. */
+function mayHaveBeenCharged(error: TtsProviderError): boolean {
+  return error.delivery !== 'not_sent' && (error.uncertain || error.delivery === 'unknown');
+}
+
 function renderFailure(error: unknown, attempted: boolean): { code: AudioJobErrorCode; wait?: RetryWait } {
   if (error instanceof AudioJobWait) {
     const { code, retryAt } = error;
@@ -1825,7 +1869,9 @@ function renderFailure(error: unknown, attempted: boolean): { code: AudioJobErro
   if (error instanceof TtsProviderError) {
     const { code, retryAt, uncertain } = error;
     if (!uncertain && (code === 'quota' || code === 'rate_limit')) return { code, wait: { code, retryAt, kind: 'wait' } };
-    const retryable = uncertain || code === 'unavailable' || code === 'timeout';
+    // Automatically resending a possibly-charged attempt would double-bill; fail the job for an
+    // explicit manual retry instead. Only proven not-sent transient failures retry automatically.
+    const retryable = !mayHaveBeenCharged(error) && (code === 'unavailable' || code === 'timeout');
     return { code, wait: retryable ? { code, retryAt, kind: 'retry' } : undefined };
   }
   const reason = (error as { code?: unknown } | null)?.code;
