@@ -206,4 +206,49 @@ describe('ContinuousAudio', () => {
     expect(second.playing).not.toHaveBeenCalled();
     expect(second.ended).not.toHaveBeenCalled();
   });
+  it('times out a paused drain instead of hanging, then drains after resume', async () => {
+    const { context, player } = setup();
+    player.appendBuffer(buffer(2), false, 0, events());
+    await context.moveTo(0.54);
+    player.pause();
+    let settled = false;
+    const drained = player.drain(5_000).then((value) => { settled = true; return value; });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await drained).toBe(false);
+    expect(await player.resume()).toBe(true);
+    const again = player.drain(5_000);
+    await context.moveTo(2.1);
+    expect(await again).toBe(true);
+    player.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not truncate a drain that is still playing', async () => {
+    const { context, player } = setup();
+    player.appendBuffer(buffer(8), false, 0, events());
+    let settled = false;
+    const drained = player.drain(1_000).then((value) => { settled = true; return value; });
+    await context.moveTo(4);
+    expect(settled).toBe(false);
+    await context.moveTo(8.1);
+    expect(await drained).toBe(true);
+    player.dispose();
+  });
+
+  it('starts the paused-drain budget when pause lands mid-drain', async () => {
+    const { context, player } = setup();
+    player.appendBuffer(buffer(8), false, 0, events());
+    let settled = false;
+    const drained = player.drain(2_000).then((value) => { settled = true; return value; });
+    await context.moveTo(3);
+    expect(settled).toBe(false);
+    player.pause();
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await drained).toBe(false);
+    player.dispose();
+  });
 });

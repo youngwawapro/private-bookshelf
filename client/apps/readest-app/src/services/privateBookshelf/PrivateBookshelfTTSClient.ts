@@ -30,7 +30,7 @@ import { createCastAnchor, createMediaRanges, splitsSurrogatePair, type CastRang
 import { getAlreadyRunningPcmContext, getRunningPcmContext, PcmDecoder, PcmStreamPlayer, SAMPLE_RATE as PCM_SAMPLE_RATE } from './pcmStream';
 import { SpeechLookahead, waitForSpeech } from './speechLookahead';
 import { BufferedWebAudioClip } from './bufferedWebAudioClip';
-import { AudioRecoveryError, CLOCK_STALL_MS, ContinuousAudio, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState } from './continuousAudio';
+import { AudioRecoveryError, CLOCK_STALL_MS, ContinuousAudio, PAUSED_DRAIN_TIMEOUT_MS, type ContinuousPlayback, type ContinuousPlaybackInfo, type ContinuousState } from './continuousAudio';
 import { NativeContinuousAudio, prefersNativeContinuousAudio } from './nativeContinuousAudio';
 import { emitPlaybackDiagnostic, mediaReading, PlaybackQuality, playbackQualityError, type QualityMedia } from './playbackQuality';
 
@@ -862,7 +862,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       signal.throwIfAborted();
       completed = true;
     } catch (error) {
-      await queue?.drain().catch(() => undefined);
+      await queue?.drain(PAUSED_DRAIN_TIMEOUT_MS).catch(() => undefined);
       if (signal.aborted) return;
       if (queue?.signal.reason instanceof AudioRecoveryError) error = queue.signal.reason;
       this.clearPreparation?.();
@@ -1293,7 +1293,7 @@ export class PrivateBookshelfTTSClient implements TTSClient {
       await queue?.drain();
       completed = true;
     } catch (error) {
-      await queue?.drain().catch(() => undefined);
+      await queue?.drain(PAUSED_DRAIN_TIMEOUT_MS).catch(() => undefined);
       if (!signal.aborted) {
         if (queue?.signal.reason instanceof AudioRecoveryError) error = queue.signal.reason;
         this.clearPreparation?.();

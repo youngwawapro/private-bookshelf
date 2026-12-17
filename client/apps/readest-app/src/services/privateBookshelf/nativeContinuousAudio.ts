@@ -211,16 +211,31 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     this.waiters.clear();
   }
 
-  private async waitWhile(blocked: () => boolean) {
+  private async waitWhile(blocked: () => boolean, pausedTimeoutMs?: number): Promise<boolean> {
+    let pausedSince: number | undefined;
     while (blocked()) {
       this.signal.throwIfAborted();
-      await new Promise<void>(resolve => this.waiters.add(resolve));
+      let waitMs: number | undefined;
+      if (pausedTimeoutMs !== undefined && this.paused) {
+        pausedSince ??= performance.now();
+        waitMs = pausedTimeoutMs - (performance.now() - pausedSince);
+        if (waitMs <= 0) return false;
+      } else pausedSince = undefined;
+      await new Promise<void>(resolve => {
+        const wake = () => { clearTimeout(timer); resolve(); };
+        const timer = waitMs === undefined ? undefined : setTimeout(() => {
+          this.waiters.delete(wake);
+          resolve();
+        }, waitMs);
+        this.waiters.add(wake);
+      });
     }
     this.signal.throwIfAborted();
+    return true;
   }
 
-  waitForCapacity() {
-    return this.waitWhile(() => this.paused || this.remaining() >= TARGET_SECONDS ||
+  async waitForCapacity(): Promise<void> {
+    await this.waitWhile(() => this.paused || this.remaining() >= TARGET_SECONDS ||
       this.pending.length + (this.block?.spans.length ?? 0) >= MAX_QUEUED_CLIPS);
   }
 
@@ -231,9 +246,9 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     this.update();
   }
 
-  drain() {
+  drain(pausedTimeoutMs?: number): Promise<boolean> {
     this.releaseTitle();
-    return this.waitWhile(() => !this.empty || this.paused);
+    return this.waitWhile(() => !this.empty || this.paused, pausedTimeoutMs);
   }
 
   afterPlayed(callback: () => void) {
@@ -463,6 +478,7 @@ export class NativeContinuousAudio implements ContinuousPlayback {
     clearTimeout(this.timer);
     this.playAttempt?.abort();
     this.element?.pause();
+    this.wake();
     this.notify('paused');
   }
 
