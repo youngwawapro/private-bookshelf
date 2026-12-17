@@ -1200,7 +1200,7 @@ async function route(ctx: Ctx): Promise<void> {
     const body = objectBody(ctx);
     const username = typeof body.username === "string" ? body.username : "";
     const password = typeof body.password === "string" ? body.password : "";
-    const result = ctx.sessions.login(username, password);
+    const result = await ctx.sessions.login(username, password);
     if (!result) {
       const account = ctx.db.prepare('SELECT id, username FROM users WHERE username = ? COLLATE NOCASE')
         .get(username) as { id: string; username: string } | undefined;

@@ -101,11 +101,11 @@ test("health probe is public and leaks no config or provider detail", async () =
   }
 });
 
-test("prune removes expired sessions", () => {
+test("prune removes expired sessions", async () => {
   const config = loadConfig({ PBS_DB_PATH: ":memory:" });
   const db = createDatabase(config);
   const sessions = new Sessions(db, -1, -1);
-  const issued = sessions.login("admin", config.adminPassword);
+  const issued = await sessions.login("admin", config.adminPassword);
   assert.ok(issued);
   assert.equal(sessions.authenticate(issued.accessToken), null, "expired immediately");
   assert.ok(sessions.prune() >= 0);

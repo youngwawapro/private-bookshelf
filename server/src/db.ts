@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { scryptSync, timingSafeEqual } from "node:crypto";
+import { scrypt, scryptSync, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import type { Config } from "./config.ts";
 import type {
   AccessScope,
@@ -18,11 +19,24 @@ export function hashPassword(password: string, salt = randomBytesHex()): string 
   return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
+const scryptAsync = promisify(scrypt);
+
+/**
+ * Async verification: scrypt runs on the libuv thread pool instead of
+ * blocking the event loop, so concurrent login attempts cannot stall every
+ * other request behind one password check. Hashing new passwords stays
+ * synchronous (hashPassword above): it only happens on admin writes, never
+ * on the unauthenticated login path.
+ */
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const parts = stored.split("$");
-  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
+  const wellFormed = parts.length === 3 && parts[0] === "scrypt" &&
+    parts[1].length > 0 && parts[1].length <= 128 &&
+    /^[0-9a-f]+$/i.test(parts[2]) && parts[2].length % 2 === 0 &&
+    parts[2].length >= 64 && parts[2].length <= 256;
+  if (!wellFormed) return false;
   const expected = Buffer.from(parts[2], "hex");
-  const actual = scryptSync(password, parts[1], expected.length);
+  const actual = await scryptAsync(password, parts[1], expected.length);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 

@@ -52,9 +52,9 @@ export class Sessions {
     this.prune();
   }
 
-  login(username: string, password: string): LoginSession | null {
+  async login(username: string, password: string): Promise<LoginSession | null> {
     const user = findUserByUsername(this.db, username);
-    if (!user || user.disabled || !verifyPassword(password, user.passwordHash)) return null;
+    if (!user || user.disabled || !(await verifyPassword(password, user.passwordHash))) return null;
     return withImmediateTransaction(this.db, () => {
       const current = findUserById(this.db, user.id);
       if (!current || current.disabled || current.passwordHash !== user.passwordHash || current.username !== username) {
