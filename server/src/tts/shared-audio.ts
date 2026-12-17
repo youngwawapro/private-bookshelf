@@ -854,12 +854,28 @@ export class SharedAudio {
       const row = this.#currentMedia(key, id, hash);
       if (!row) throw new Error('audio_corrupt');
       const lease = this.#leaseRead(row, now);
-      this.#mediaReaders.set(lease, { id, hash, expires: now + this.#readLeaseMs });
+      this.#mediaReaders.set(lease, { id, hash, expires: now + this.#readLeaseMs, dbExpires: now + this.#readLeaseMs });
       return lease;
     }));
+    // A slow download can outlive the read lease while the response is still
+    // open (backpressure stalls between chunk reads). Renew every lease
+    // until serving finishes so expiry never masquerades as corruption;
+    // the leases are released in the finally below either way.
+    const renew = setInterval(() => {
+      const at = this.#now();
+      for (const lease of leases) {
+        const reservation = this.#mediaReaders.get(lease);
+        if (!reservation || reservation.expires <= at) continue;
+        try {
+          if (lease.renew()) reservation.expires = reservation.dbExpires = at + this.#readLeaseMs;
+        } catch { /* A failed renew surfaces as audio_corrupt on the next read. */ }
+      }
+    }, Math.max(1, Math.floor(this.#readLeaseMs / 3)));
+    renew.unref?.();
     try {
       return await serve((index, start, end) => this.readMedia(keys[index]!, parts[index]!.hash, start, end, leases[index]));
     } finally {
+      clearInterval(renew);
       this.#writeTransaction(() => {
         for (const lease of leases) {
           this.#mediaReaders.delete(lease);
@@ -869,7 +885,7 @@ export class SharedAudio {
     }
   }
 
-  readonly #mediaReaders = new WeakMap<SharedAudioLease, { id: string; hash: string; expires: number }>();
+  readonly #mediaReaders = new WeakMap<SharedAudioLease, { id: string; hash: string; expires: number; dbExpires: number }>();
 
   /** Read an absolute, half-open source range under a short-lived physical object lease. */
   async readMedia(key: SharedAudioKey, hash: string, start: number, end: number, held?: SharedAudioLease): Promise<Buffer> {
@@ -879,6 +895,15 @@ export class SharedAudio {
     const reservation = held && this.#mediaReaders.get(held);
     if (held && (!reservation || reservation.id !== id || reservation.hash !== hash || reservation.expires <= now)) {
       throw new Error('audio_corrupt');
+    }
+    if (reservation) {
+      reservation.expires = now + this.#readLeaseMs;
+      // Keep the durable lease ahead of expiry without a write per chunk:
+      // renew only once half the lease has elapsed since the last renew.
+      if (reservation.dbExpires - now <= this.#readLeaseMs / 2) {
+        if (!held!.renew()) throw new Error('audio_corrupt');
+        reservation.dbExpires = now + this.#readLeaseMs;
+      }
     }
     const acquire = () => {
       const row = this.#currentMedia(key, id, hash);
